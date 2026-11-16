@@ -1,0 +1,210 @@
+name: build-image
+
+on:
+  schedule:
+    - cron: "20 4 * * *" # daily, picks up new Kinoite base + RPM Fusion updates
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  FEDORA_VERSION: "45"
+  IMAGE_DESC: "Fedora Kinoite + RPM Fusion media & gaming addons"
+  # Fixed image name, independent of the repository name
+  IMAGE_NAME: "kinoite-plus"
+
+# Only pull request builds are cancelled by newer ones. On main, a cancelled
+# run could stop between pushing and signing; runs there wait their turn.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        # Explicit bash adds -o pipefail, so a failing command in a pipe
+        # fails the step instead of passing on empty output
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force
+          df -h /
+
+      - name: Prepare names and tags
+        id: meta
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          NAME="${IMAGE_NAME}"
+          DATE="$(date -u +%Y%m%d)"
+          echo "registry=ghcr.io/${OWNER}" >> "$GITHUB_OUTPUT"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${OWNER}/${NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${FEDORA_VERSION}.${DATE}" >> "$GITHUB_OUTPUT"
+          echo "dated_tag=${FEDORA_VERSION}-${DATE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build image
+        run: |
+          sudo podman build \
+            --pull=always \
+            --build-arg FEDORA_VERSION="${FEDORA_VERSION}" \
+            --build-arg IMAGE_REGISTRY="${{ steps.meta.outputs.registry }}" \
+            --build-arg IMAGE_NAME="${{ steps.meta.outputs.name }}" \
+            --label org.opencontainers.image.title="${{ steps.meta.outputs.name }}" \
+            --label org.opencontainers.image.description="${IMAGE_DESC}" \
+            --label org.opencontainers.image.source="${{ github.server_url }}/${{ github.repository }}" \
+            --label org.opencontainers.image.version="${{ steps.meta.outputs.version }}" \
+            --label containers.bootc=1 \
+            --tag "${{ steps.meta.outputs.image }}:build" \
+            -f Containerfile .
+
+      # Skip publishing when the image content hasn't changed.
+      #
+      # Why: every build gets a new digest, even with identical content
+      # (date label, timestamps). Without this check, clients would stage
+      # an "update" every day.
+      #
+      # How: this step hashes three things into a fingerprint:
+      #   - the Fedora version
+      #   - our build files (git hashes of Containerfile, build_files/,
+      #     system_files/, cosign.pub and this workflow)
+      #   - the name and version of every package in the image
+      #     (Kinoite base, RPM Fusion, 1Password)
+      # The fingerprint is stored as a label on each published image.
+      #
+      # Result:
+      #   - Scheduled run, fingerprint same as on :latest: stop here.
+      #   - Everything else publishes: changed fingerprint, pushes to main,
+      #     manual runs, or a :latest that can't be read or has no label.
+      - name: Check for changes
+        id: changes
+        run: |
+          IMAGE="${{ steps.meta.outputs.image }}"
+          PACKAGES="$(sudo podman run --rm --entrypoint /usr/bin/rpm "${IMAGE}:build" \
+            -qa --qf '%{NEVRA}\n' | LC_ALL=C sort)"
+          echo "::group::Packages ($(wc -l <<< "${PACKAGES}"))"
+          echo "${PACKAGES}"
+          echo "::endgroup::"
+          FINGERPRINT="$({
+            echo "fedora ${FEDORA_VERSION}"
+            for path in Containerfile build_files system_files cosign.pub .github/workflows/build.yml; do
+              echo "${path} $(git rev-parse "HEAD:${path}")"
+            done
+            echo "${PACKAGES}"
+          } | sha256sum | cut -d' ' -f1)"
+          # No :latest yet (first build, or the package was deleted): publish,
+          # and rechunk without a previous build to base the layout on
+          HAS_LATEST=false
+          PREVIOUS=""
+          if LATEST="$(skopeo inspect --no-tags "docker://${IMAGE}:latest" 2>/dev/null)"; then
+            HAS_LATEST=true
+            PREVIOUS="$(jq -r '.Labels["kinoite-plus.fingerprint"] // empty' <<< "${LATEST}")"
+          else
+            echo "::notice::No readable ${IMAGE}:latest (first build, or the package is private)"
+          fi
+          echo "Fingerprint: ${FINGERPRINT}"
+          echo "Previous:    ${PREVIOUS:-<none>}"
+          SKIP=false
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${FINGERPRINT}" = "${PREVIOUS}" ]; then
+            SKIP=true
+            echo "::notice::No changes since the last published image, skipping publish"
+          fi
+          echo "fingerprint=${FINGERPRINT}" >> "$GITHUB_OUTPUT"
+          echo "skip=${SKIP}" >> "$GITHUB_OUTPUT"
+          echo "has_latest=${HAS_LATEST}" >> "$GITHUB_OUTPUT"
+
+      # Repack the image into layers grouped by package (like Fedora's base),
+      # so updates only download what changed. --previous-build (when there
+      # is a :latest) keeps the layer layout stable between builds. 1Password,
+      # which rpm no longer owns after the move, gets its own layer via the
+      # user.component xattr (see 25-1password.sh).
+      - name: Rechunk image
+        if: steps.changes.outputs.skip != 'true'
+        run: |
+          IMAGE="${{ steps.meta.outputs.image }}"
+          PREVIOUS_BUILD=()
+          if [ "${{ steps.changes.outputs.has_latest }}" = "true" ]; then
+            PREVIOUS_BUILD=(--previous-build "docker://${IMAGE}:latest")
+          fi
+          sudo podman run --rm --privileged \
+            -v /var/lib/containers:/var/lib/containers \
+            --entrypoint /usr/bin/rpm-ostree "${IMAGE}:build" \
+            compose build-chunked-oci --bootc --format-version=1 --max-layers 128 \
+            "${PREVIOUS_BUILD[@]}" \
+            --label "kinoite-plus.fingerprint=${{ steps.changes.outputs.fingerprint }}" \
+            --from "${IMAGE}:build" \
+            --output "containers-storage:${IMAGE}:chunked"
+          sudo podman rmi "${IMAGE}:build"
+
+      - name: Install cosign
+        if: github.event_name != 'pull_request' && steps.changes.outputs.skip != 'true'
+        uses: sigstore/cosign-installer@v3
+
+      # The dated tag is pushed and signed first. Only then do 45 and latest
+      # move to the same digest, so they never point to an unsigned image,
+      # even if signing fails.
+      - name: Push and sign
+        if: github.event_name != 'pull_request' && steps.changes.outputs.skip != 'true'
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}
+          COSIGN_PASSWORD: ""
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "${COSIGN_PRIVATE_KEY}" ]; then
+            echo "::error::SIGNING_SECRET is not set - see README"; exit 1
+          fi
+          IMAGE="${{ steps.meta.outputs.image }}"
+
+          login() {
+            echo "${GHCR_TOKEN}" | \
+              sudo podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          }
+
+          # GHCR sporadically rejects blob uploads ("unauthenticated: User
+          # cannot be authenticated with the token provided"), so log in again
+          # and retry. Layers that already made it are skipped on the retry.
+          # Writes the pushed digest to /tmp/digest.
+          push_tag() {
+            sudo podman tag "${IMAGE}:chunked" "${IMAGE}:$1"
+            for attempt in 1 2 3; do
+              sudo podman push --digestfile /tmp/digest "${IMAGE}:$1" && return 0
+              [ "${attempt}" -lt 3 ] || break
+              echo "::warning::Push of $1 failed (attempt ${attempt}), retrying in 30s"
+              sleep 30
+              login
+            done
+            echo "::error::Pushing $1 failed 3 times"
+            return 1
+          }
+
+          login
+          push_tag "${{ steps.meta.outputs.dated_tag }}"
+          DIGEST="$(cat /tmp/digest)"
+
+          echo "${GHCR_TOKEN}" | \
+            cosign login ghcr.io -u "${{ github.actor }}" --password-stdin
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY "${IMAGE}@${DIGEST}"
+
+          for tag in "${FEDORA_VERSION}" latest; do
+            push_tag "${tag}"
+            if [ "$(cat /tmp/digest)" != "${DIGEST}" ]; then
+              echo "::error::${tag} got digest $(cat /tmp/digest), not the signed ${DIGEST}"
+              exit 1
+            fi
+          done
+          echo "::notice::Published and signed ${IMAGE}@${DIGEST}"
