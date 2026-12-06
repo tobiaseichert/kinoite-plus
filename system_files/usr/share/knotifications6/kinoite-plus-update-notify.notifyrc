@@ -1,0 +1,14 @@
+# Lists "Kinoite Plus Updates" in System Settings → Notifications. Plasma
+# skips NoDisplay desktop files there, but not notifyrc files. The
+# notifications come from notify-send with the x-kde-appname hint, so the
+# app-wide switches (popups, history) apply to them.
+[Global]
+IconName=/usr/share/pixmaps/fedora-logo-sprite.svg
+Name=Kinoite Plus Updates
+Comment=Notifications about staged system updates
+DesktopEntry=kinoite-plus-update-notify
+
+[Event/updateStaged]
+Name=System update ready
+Comment=An OS update is staged and will be installed on the next restart
+Action=Popup

@@ -1,0 +1,15 @@
+[Unit]
+Description=Watch for staged OS updates
+PartOf=graphical-session.target
+# plasma-workspace.target (plasmashell, the notification server) starts
+# before graphical-session.target
+After=graphical-session.target
+ConditionUser=!@system
+
+[Path]
+# rpm-ostree writes this when it stages an update (and removes it on reboot)
+PathChanged=/run/ostree/staged-deployment
+Unit=kinoite-plus-update-notify.service
+
+[Install]
+WantedBy=graphical-session.target

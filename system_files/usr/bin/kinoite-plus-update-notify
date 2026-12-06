@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Tells the user once per staged OS update that it will be installed on the
+# next restart. rpm-ostreed-automatic stages updates in the background, and
+# Discover (with Fedora's default unattended updates) doesn't prompt for the
+# restart, so without this there is no hint at all.
+#
+# Runs from kinoite-plus-update-notify.service: at login, and whenever
+# /run/ostree/staged-deployment changes (kinoite-plus-update-notify.path).
+#
+# Turning it off for good: System Settings → Notifications → Kinoite Plus
+# Updates. Muting for a while: `kinoite-plus-update-notify mute 3d`.
+set -euo pipefail
+
+APP_ID=kinoite-plus-update-notify
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/${APP_ID}"
+NOTIFIED="${STATE}/notified-commit"   # ostree commit of the last staged
+                                      # deployment we told about
+MUTED_UNTIL="${STATE}/muted-until"    # epoch seconds
+UNMUTE_UNIT="${APP_ID}-unmute"        # transient timer that ends a mute
+
+usage() {
+    cat <<EOF
+Usage: ${APP_ID} [COMMAND]
+
+  check            Notify about a staged update, once per update (default)
+  mute [DURATION]  Hold back notifications, e.g. 30m, 12h, 3d (default 3d)
+  unmute           End a mute; a pending update is notified right away
+  status           Show the staged update and the mute state
+
+Turn notifications off for good in System Settings → Notifications →
+Kinoite Plus Updates.
+EOF
+}
+
+now() { date +%s; }
+
+muted_until() {
+    local until=0
+    [[ -f "${MUTED_UNTIL}" ]] && until="$(<"${MUTED_UNTIL}")"
+    if [[ "${until}" =~ ^[0-9]+$ ]] && (( until > $(now) )); then
+        echo "${until}"
+    fi
+}
+
+fmt_time() { date -d "@$1" '+%a %d %b %H:%M'; }
+
+# Starts a check through the service, so only one instance ever runs.
+start_check() { systemctl --user start --no-block "${APP_ID}.service"; }
+
+cmd_check() {
+    local status staged
+    status="$(rpm-ostree status --json)"
+    staged="$(jq -c 'first(.deployments[] | select(.staged == true)) // empty' <<< "${status}")"
+    [[ -n "${staged}" ]] || exit 0
+
+    # The commit, not the image digest: `rpm-ostree install` stages a new
+    # deployment from the same image, which should be notified too.
+    local commit
+    commit="$(jq -r '.checksum' <<< "${staged}")"
+    if [[ -f "${NOTIFIED}" && "$(<"${NOTIFIED}")" == "${commit}" ]]; then
+        exit 0
+    fi
+
+    local until
+    until="$(muted_until)"
+    if [[ -n "${until}" ]]; then
+        # Not recorded as notified: the unmute timer (or the next login)
+        # brings it up once the mute is over.
+        echo "Update staged, but muted until $(fmt_time "${until}")"
+        exit 0
+    fi
+
+    local version booted changes body
+    version="$(jq -r '.version // empty' <<< "${staged}")"
+    booted="$(jq -r '.deployments[] | select(.booted == true) | .checksum' <<< "${status}")"
+    changes="$(rpm-ostree db diff --format=json "${booted}" "${commit}" \
+        | jq '.pkgdiff | length' || echo 0)"
+    case "${changes}" in
+        0) body="" ;;
+        1) body="1 package changed. " ;;
+        *) body="${changes} packages changed. " ;;
+    esac
+    body="${version:+Version ${version}: }${body}Installed on the next restart."
+
+    # Recorded before showing, so a second trigger while the notification
+    # is open doesn't show it twice. Undone if it couldn't be shown.
+    mkdir -p "${STATE}"
+    echo "${commit}" > "${NOTIFIED}"
+
+    local action
+    if ! action="$(notify-send \
+            --app-name="Kinoite Plus Updates" \
+            --icon=/usr/share/pixmaps/fedora-logo-sprite.svg \
+            --hint="string:desktop-entry:${APP_ID}" \
+            --hint="string:x-kde-appname:${APP_ID}" \
+            --hint="string:x-kde-eventId:updateStaged" \
+            --action=restart=Restart \
+            "System update ready" "${body}")"; then
+        rm -f "${NOTIFIED}"
+        echo "Could not show the notification" >&2
+        exit 1
+    fi
+
+    # Opens Plasma's restart dialog (can be cancelled), not an instant reboot
+    if [[ "${action}" == "restart" ]]; then
+        busctl --user call org.kde.LogoutPrompt /LogoutPrompt \
+            org.kde.LogoutPrompt promptReboot \
+            || echo "Could not open the restart dialog" >&2
+    fi
+
+    # Another update may have been staged while the notification was open
+    exec "$0" check
+}
+
+cmd_mute() {
+    local duration="${1:-3d}" seconds
+    if [[ "${duration}" =~ ^([0-9]+)([mhd])$ ]]; then
+        case "${BASH_REMATCH[2]}" in
+            m) seconds=$(( BASH_REMATCH[1] * 60 )) ;;
+            h) seconds=$(( BASH_REMATCH[1] * 3600 )) ;;
+            d) seconds=$(( BASH_REMATCH[1] * 86400 )) ;;
+        esac
+    else
+        echo "Invalid duration '${duration}', use e.g. 30m, 12h or 3d" >&2
+        exit 2
+    fi
+    (( seconds > 0 )) || { echo "Duration must be greater than 0" >&2; exit 2; }
+
+    local until=$(( $(now) + seconds ))
+    mkdir -p "${STATE}"
+    echo "${until}" > "${MUTED_UNTIL}"
+
+    # Check again when the mute ends. Doesn't survive a logout, but the
+    # check at login covers that.
+    systemctl --user stop "${UNMUTE_UNIT}.timer" 2>/dev/null || true
+    systemd-run --user --quiet --collect --unit="${UNMUTE_UNIT}" \
+        --on-active="${seconds}s" \
+        systemctl --user start --no-block "${APP_ID}.service"
+
+    echo "Update notifications muted until $(fmt_time "${until}")"
+}
+
+cmd_unmute() {
+    rm -f "${MUTED_UNTIL}"
+    systemctl --user stop "${UNMUTE_UNIT}.timer" 2>/dev/null || true
+    start_check
+    echo "Update notifications unmuted"
+}
+
+cmd_status() {
+    local staged commit until
+    staged="$(rpm-ostree status --json \
+        | jq -c 'first(.deployments[] | select(.staged == true)) // empty')"
+    if [[ -z "${staged}" ]]; then
+        echo "Staged update: none"
+    else
+        commit="$(jq -r '.checksum' <<< "${staged}")"
+        echo "Staged update: $(jq -r '.version // "?"' <<< "${staged}") (commit ${commit:0:12})"
+        if [[ -f "${NOTIFIED}" && "$(<"${NOTIFIED}")" == "${commit}" ]]; then
+            echo "Notified:      yes"
+        else
+            echo "Notified:      not yet"
+        fi
+    fi
+    until="$(muted_until)"
+    if [[ -n "${until}" ]]; then
+        echo "Muted:         until $(fmt_time "${until}")"
+    else
+        echo "Muted:         no"
+    fi
+}
+
+case "${1:-check}" in
+    check)          cmd_check ;;
+    mute)           shift; cmd_mute "$@" ;;
+    unmute)         cmd_unmute ;;
+    status)         cmd_status ;;
+    -h|--help|help) usage ;;
+    *)              usage >&2; exit 2 ;;
+esac

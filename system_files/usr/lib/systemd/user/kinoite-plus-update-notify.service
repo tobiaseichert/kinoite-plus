@@ -1,0 +1,15 @@
+[Unit]
+Description=Notify about staged OS updates
+PartOf=graphical-session.target
+# plasma-workspace.target (plasmashell, the notification server) starts
+# before graphical-session.target
+After=graphical-session.target
+ConditionUser=!@system
+
+[Service]
+# Keeps running while the notification is open, to handle its Restart button
+Type=exec
+ExecStart=/usr/bin/kinoite-plus-update-notify check
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Kinoite Plus Updates
+Comment=Notifications about staged system updates
+Icon=/usr/share/pixmaps/fedora-logo-sprite.svg
+Exec=/usr/bin/kinoite-plus-update-notify check
+Terminal=false
+NoDisplay=true
